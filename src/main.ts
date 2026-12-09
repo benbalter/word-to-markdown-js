@@ -16,6 +16,7 @@ import {
 import { applyListStarts, labelNumbering } from './numbering.js';
 import { reportProgress } from './progress.js';
 import { extensionForContentType } from './image-types.js';
+import type { ConfluenceOptions } from './confluence.js';
 import fs from 'fs/promises';
 import path from 'path';
 
@@ -24,6 +25,8 @@ import path from 'path';
  * points with the curly quotes Word writes for English, so the two can only be
  * told apart by context.
  */
+export type { ConfluenceOptions, WikiMarkup } from './confluence.js';
+
 export type QuoteStyle = 'auto' | 'ascii' | 'preserve';
 
 export interface ConvertOptions {
@@ -2259,9 +2262,15 @@ export default async function convert(
  * notes at the end; images link by file name (`!image1.png!`), to be attached
  * to the page; ordered lists lose any start number.
  *
+ * Pass `target: 'jira'` for Jira's renderer, and `transform` to edit the
+ * parsed tree first (a `wikiMarkup` node is written verbatim).
+ *
  * Loaded on first use, so plain conversions don't pay for its parser.
  */
-export async function markdownToConfluence(markdown: string): Promise<string> {
+export async function markdownToConfluence(
+  markdown: string,
+  options?: ConfluenceOptions,
+): Promise<string> {
   const { toConfluenceWiki } = await import('./confluence.js');
-  return toConfluenceWiki(markdown);
+  return toConfluenceWiki(markdown, options);
 }
