@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-09
+
+### Added
+
+- `markdownToConfluence()` and `toConfluenceWiki()` take a `transform(tree)` option that edits the parsed Markdown tree before it's written. A `{ type: 'wikiMarkup', value }` node is written verbatim, so you can add macros (ticket links, mentions, status lozenges) to parsed text instead of running regexes over raw Markdown, which can't tell a code span or URL from prose. Parsing never produces a `wikiMarkup` node, so document text can't inject one. (#452)
+- `target: 'jira'` writes GitHub alerts as a titled `{panel}`, since Jira's wiki renderer shows `{info}` and its siblings as literal text. (#452)
+- Task lists and GitHub alerts in Confluence wiki markup: `- [ ]` and `- [x]` become `☐` and `(/)`, and `> [!NOTE]` and friends become `{info}`, `{tip}`, `{note}`, and `{warning}` panels. (#452)
+
+### Fixed
+
+- Confluence wiki markup no longer breaks a whole paragraph over one literal bracket. Confluence rejects a paragraph containing `\[`, so "the `[Draft]` folder" or `items[0]` came back as an "unmigrated wiki markup" box. Brackets and braces are now written as entities (`&#91;`, `&#123;`), which also stops `{{name}}` in prose from rendering as monospace. (#452)
+- Escaped emoticons (`TL;DR`) and a line starting with `h1.` or `bq.` no longer show a stray backslash in Confluence. (#452)
+- Code blocks, quotes, and tables in a list item stay in that item in Confluence wiki markup, instead of moving to after the whole list. (#452)
+- HTML comments are dropped from Confluence wiki markup, including multi-line ones containing `>`, which used to leak `-->` as text, and a dropped block tag (`<summary>`, `<div>`) no longer runs the words on either side together. (#452)
+
 ## [0.10.0] - 2026-11-25
 
 ### Added
@@ -194,7 +209,8 @@ These change the Markdown produced for affected documents.
 - Documented the `images`, `imageDir`, `numberedLists`, and `underline` options for both the library and the CLI.
 - Corrected the docs and web UI: **superscript and subscript are preserved** as inline `<sup>`/`<sub>` tags. This was already the case in 0.2.0 — only the documentation, which previously listed them as unsupported, was wrong.
 
-[Unreleased]: https://github.com/benbalter/word-to-markdown-js/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/benbalter/word-to-markdown-js/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/benbalter/word-to-markdown-js/releases/tag/v0.11.0
 [0.10.0]: https://github.com/benbalter/word-to-markdown-js/releases/tag/v0.10.0
 [0.9.0]: https://github.com/benbalter/word-to-markdown-js/releases/tag/v0.9.0
 [0.8.0]: https://github.com/benbalter/word-to-markdown-js/releases/tag/v0.8.0
