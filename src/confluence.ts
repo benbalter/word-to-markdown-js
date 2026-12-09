@@ -12,6 +12,8 @@
 // the remark packages the page's preview already loads, so the browser
 // downloads no new parser.
 import type {
+  Blockquote,
+  Literal,
   Nodes,
   PhrasingContent,
   Root,
@@ -26,6 +28,41 @@ import { unified } from 'unified';
 import { extensionForContentType } from './image-types.js';
 
 const processor = unified().use(remarkParse).use(remarkGfm);
+
+/**
+ * Wiki markup written out verbatim, for a `transform` to put in the tree
+ * (a macro like `{jira:KEY}`, a mention like `[~name]`). Parsing never makes
+ * one, so a document's own text can't become markup through it.
+ */
+export interface WikiMarkup extends Literal {
+  type: 'wikiMarkup';
+}
+
+declare module 'mdast' {
+  interface PhrasingContentMap {
+    wikiMarkup: WikiMarkup;
+  }
+  interface RootContentMap {
+    wikiMarkup: WikiMarkup;
+  }
+  interface BlockContentMap {
+    wikiMarkup: WikiMarkup;
+  }
+}
+
+export interface ConfluenceOptions {
+  /**
+   * `jira` writes for Jira's wiki renderer, which has no `{info}`-style
+   * panels: GitHub alerts become a titled `{panel}` there.
+   */
+  target?: 'confluence' | 'jira';
+  /**
+   * Edit the parsed Markdown (mdast) before it's written, for markup the
+   * converter doesn't know, such as macros. Nodes of type `wikiMarkup` are
+   * written verbatim.
+   */
+  transform?: (tree: Root) => void;
+}
 
 // An inline run is built as pieces so a formatting marker can see the
 // characters on both sides of it once the whole run is assembled: Confluence
@@ -42,9 +79,7 @@ interface Context {
   // Link reference definitions ([text][ref]), by identifier.
   definitions: Map<string, { url: string; title?: string | null }>;
   inTable: boolean;
-  // Blocks found inside list items ({code}, tables, quotes), which a wiki list
-  // item can't hold: written after the whole list instead.
-  deferred: string[];
+  target: 'confluence' | 'jira';
 }
 
 const WORD = /[\p{L}\p{N}]/u;
@@ -55,7 +90,10 @@ const EMOTICON =
   /^(?:\((?:[yni/x!+\-?*]|on|off|\*[rgby]|flag|flagoff)\)|[:;][)(PpDd])/;
 
 // Escape prose so Confluence shows it literally. Braces would open a macro,
-// brackets a link, a pipe a table cell, `!x!` an image; the formatting
+// brackets a link, a pipe a table cell, `!x!` an image. Braces and brackets
+// become entities: Confluence's converter rejects a paragraph with `\[` in
+// it (showing it as "unmigrated wiki markup"), and `\{\{x\}\}` is still
+// monospace. The formatting
 // characters are escaped only where they could open or close formatting, so
 // "word-to-markdown" stays readable. A backslash escapes the next character
 // and `\\` is a line break, so a literal one is an entity.
@@ -75,8 +113,10 @@ function escapeText(value: string): string {
       case '}':
       case '[':
       case ']':
+        out += `&#${ch.charCodeAt(0)};`;
+        continue;
       case '|':
-        out += `\\${ch}`;
+        out += '\\|';
         continue;
       case '!':
         out += next !== undefined && !SPACE.test(next) ? '\\!' : ch;
@@ -123,8 +163,13 @@ function escapeCode(value: string): string {
 }
 
 // A line that starts like a list, heading, quote, or rule would become one.
+// Confluence shows the backslash in `\h1.`, so a heading or quote marker's
+// first letter becomes an entity instead.
 function escapeLineStart(line: string): string {
-  return /^(?:[#*-]+\s|h[1-6]\.\s|bq\.\s|----)/.test(line) ? `\\${line}` : line;
+  if (/^(?:h[1-6]|bq)\.\s/.test(line)) {
+    return `&#${line.charCodeAt(0)};${line.slice(1)}`;
+  }
+  return /^(?:[#*-]+\s|----)/.test(line) ? `\\${line}` : line;
 }
 
 function wrap(marker: string, inner: Piece[]): Piece[] {
@@ -136,6 +181,19 @@ function wrap(marker: string, inner: Piece[]): Piece[] {
     { kind: 'mark', marker, pair },
   ];
 }
+
+const BLOCK_TAGS = new Set([
+  'details',
+  'summary',
+  'div',
+  'p',
+  'li',
+  'dt',
+  'dd',
+  'td',
+  'th',
+  'tr',
+]);
 
 const HTML_MARKERS: Record<string, string> = {
   sup: '^',
@@ -219,6 +277,9 @@ function inline(nodes: PhrasingContent[], ctx: Context): Piece[] {
       case 'text':
         pieces.push({ kind: 'text', value: escapeText(node.value) });
         break;
+      case 'wikiMarkup':
+        pieces.push({ kind: 'text', value: node.value });
+        break;
       case 'strong':
         pieces.push(...wrap('*', inline(node.children, ctx)));
         break;
@@ -278,7 +339,12 @@ function inline(nodes: PhrasingContent[], ctx: Context): Piece[] {
           break;
         }
         const marker = HTML_MARKERS[name];
-        if (!marker) break;
+        if (!marker) {
+          // A dropped block tag still separates its text from the next word
+          // (<summary>More</summary>hidden).
+          if (BLOCK_TAGS.has(name)) pieces.push({ kind: 'text', value: ' ' });
+          break;
+        }
         if (tag[1]) {
           const index = open.map((entry) => entry.tag).lastIndexOf(name);
           if (index === -1) break;
@@ -338,30 +404,41 @@ function phrasing(nodes: PhrasingContent[], ctx: Context): string {
 
 function list(node: List, prefix: string, ctx: Context): string {
   const marker = prefix + (node.ordered ? '#' : '*');
-  const lines = node.children
-    .map((item) => listItem(item, marker, ctx))
-    .join('\n');
-  // The outermost list writes out what its items couldn't hold.
-  if (prefix !== '' || ctx.deferred.length === 0) return lines;
-  const deferred = ctx.deferred.splice(0);
-  return [lines, ...deferred].join('\n\n');
+  return node.children.map((item) => listItem(item, marker, ctx)).join('\n');
 }
 
-// A wiki list item is one line: its paragraphs join with line breaks, and a
-// nested list follows on its own lines with a longer marker.
+const TASK = { true: '(/) ', false: '☐ ' };
+
+// A wiki list item's text is one line, its paragraphs joined with line
+// breaks. Anything else it holds ({code}, a table, a quote, a nested list)
+// starts on the next line with no blank line before it, which keeps it inside
+// the item; text after such a block opens with a line break.
 function listItem(item: ListItem, marker: string, ctx: Context): string {
-  const text: string[] = [];
-  const nested: string[] = [];
+  const lines = [
+    `${marker} ${item.checked == null ? '' : TASK[`${item.checked}`]}`,
+  ];
+  let afterBlock = false;
   for (const child of item.children) {
-    if (child.type === 'list') nested.push(list(child, marker, ctx));
-    else if (child.type === 'paragraph' || child.type === 'heading') {
-      text.push(block(child, ctx).replace(/\n+/g, ' \\\\ '));
-    } else {
-      const rendered = block(child, ctx);
-      if (rendered) ctx.deferred.push(rendered);
+    if (child.type === 'paragraph' || child.type === 'heading') {
+      const text = block(child, ctx).replace(/\n+/g, ' \\\\ ');
+      if (afterBlock) lines.push(`\\\\ ${text}`);
+      else if (lines.length === 1 && lines[0].endsWith(' ')) lines[0] += text;
+      else lines[lines.length - 1] += ` \\\\ ${text}`;
+      afterBlock = false;
+      continue;
     }
+    const rendered =
+      child.type === 'list' ? list(child, marker, ctx) : block(child, ctx);
+    if (!rendered) continue;
+    // Blank lines inside a block are fine, but not between it and the item.
+    // A bare marker isn't an item, so a block that comes first shares its line.
+    if (child.type !== 'list' && lines.length === 1 && lines[0].endsWith(' ')) {
+      lines[0] += rendered;
+    } else lines.push(rendered);
+    afterBlock = child.type !== 'list';
   }
-  return [`${marker} ${text.join(' \\\\ ')}`.trimEnd(), ...nested].join('\n');
+  lines[0] = lines[0].trimEnd();
+  return lines.join('\n');
 }
 
 function table(node: Table, ctx: Context): string {
@@ -443,7 +520,11 @@ function block(node: RootContent, ctx: Context): string {
     case 'thematicBreak':
       return '----';
     case 'blockquote':
-      return `{quote}\n${blocks(node.children, ctx)}\n{quote}`;
+      return (
+        alert(node, ctx) ?? `{quote}\n${blocks(node.children, ctx)}\n{quote}`
+      );
+    case 'wikiMarkup':
+      return node.value;
     case 'code': {
       const language = LANGUAGES[(node.lang ?? '').toLowerCase()];
       return language
@@ -455,11 +536,48 @@ function block(node: RootContent, ctx: Context): string {
     case 'table':
       return table(node, ctx);
     case 'html':
-      // Block HTML has no wiki equivalent: keep its text.
-      return escapeText(node.value.replace(/<[^>]*>/g, ' ').trim());
+      // Block HTML has no wiki equivalent: keep its text, but not comments,
+      // whose text was never shown (and may hold a ">").
+      return escapeText(
+        node.value
+          .replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
+          .replace(/<[^>]*>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim(),
+      );
     default:
       return '';
   }
+}
+
+// GitHub alerts (> [!NOTE] alone on the quote's first line) as panels.
+const ALERTS: Record<string, [macro: string, title: string]> = {
+  NOTE: ['info', 'Note'],
+  TIP: ['tip', 'Tip'],
+  IMPORTANT: ['note', 'Important'],
+  WARNING: ['warning', 'Warning'],
+  CAUTION: ['warning', 'Caution'],
+};
+
+function alert(node: Blockquote, ctx: Context): string | undefined {
+  const [first, ...rest] = node.children;
+  const lead = first?.type === 'paragraph' ? first.children[0] : undefined;
+  if (first?.type !== 'paragraph' || lead?.type !== 'text') return undefined;
+  const match = /^\[!(\w+)\][ \t]*(?:\n|$)/.exec(lead.value);
+  const kind = match && ALERTS[match[1].toUpperCase()];
+  if (!match || !kind) return undefined;
+  const remaining = [
+    { ...lead, value: lead.value.slice(match[0].length) },
+    ...first.children.slice(1),
+  ].filter((child) => child.type !== 'text' || child.value !== '');
+  const body = blocks(
+    remaining.length ? [{ ...first, children: remaining }, ...rest] : rest,
+    ctx,
+  );
+  const [macro, title] = kind;
+  return ctx.target === 'jira'
+    ? `{panel:title=${title}}\n${body}\n{panel}`
+    : `{${macro}}\n${body}\n{${macro}}`;
 }
 
 function blocks(nodes: RootContent[], ctx: Context): string {
@@ -485,14 +603,19 @@ function collectDefinitions(node: Nodes, ctx: Context): void {
  * listed at the end, inline images are named `image1.png`, `image2.jpg`, … in
  * document order (as `images: 'extract'` names the files to attach), and
  * ordered lists lose any start number, which wiki markup can't express.
+ * Task list items get a tick or an empty box, and GitHub alerts become panels.
  */
-export function toConfluenceWiki(markdown: string): string {
+export function toConfluenceWiki(
+  markdown: string,
+  options: ConfluenceOptions = {},
+): string {
   const tree = processor.parse(markdown) as Root;
+  options.transform?.(tree);
   const ctx: Context = {
     images: 0,
     definitions: new Map(),
     inTable: false,
-    deferred: [],
+    target: options.target ?? 'confluence',
   };
   collectDefinitions(tree, ctx);
   const body = tree.children.filter(

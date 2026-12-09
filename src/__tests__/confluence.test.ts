@@ -1,4 +1,5 @@
-import { toConfluenceWiki } from '../confluence.js';
+import type { Root, RootContent } from 'mdast';
+import { toConfluenceWiki, type WikiMarkup } from '../confluence.js';
 import convert, { markdownToConfluence } from '../main.js';
 
 describe('toConfluenceWiki', () => {
@@ -26,7 +27,17 @@ describe('toConfluenceWiki', () => {
         'Use {name} and [x] or a|b. Wow !img! and (i) :) C:\\dir -struck- ',
       ),
     ).toBe(
-      'Use \\{name\\} and \\[x\\] or a\\|b. Wow \\!img! and \\(i) \\:) C:&#92;dir \\-struck\\-',
+      'Use &#123;name&#125; and &#91;x&#93; or a\\|b. Wow \\!img! and \\(i) \\:) C:&#92;dir \\-struck\\-',
+    );
+  });
+
+  // Confluence's converter turns a paragraph containing \[ into an
+  // "unmigrated wiki markup" block, and reads \{\{x\}\} as monospace.
+  it('writes braces and brackets as entities', () => {
+    expect(
+      toConfluenceWiki('The "[Draft] Notes" folder, items[0], {{name}}'),
+    ).toBe(
+      'The "&#91;Draft&#93; Notes" folder, items&#91;0&#93;, &#123;&#123;name&#125;&#125;',
     );
   });
 
@@ -38,7 +49,11 @@ describe('toConfluenceWiki', () => {
 
   it('escapes a paragraph that would start a list or heading', () => {
     expect(toConfluenceWiki('\\- not a list')).toBe('\\- not a list');
-    expect(toConfluenceWiki('h1\\. not a heading')).toBe('\\h1. not a heading');
+    // Confluence shows the backslash in \\h1., so the h is an entity.
+    expect(toConfluenceWiki('h1\\. not a heading')).toBe(
+      '&#104;1. not a heading',
+    );
+    expect(toConfluenceWiki('bq\\. not a quote')).toBe('&#98;q. not a quote');
   });
 
   it('turns soft line breaks into spaces and hard breaks into newlines', () => {
@@ -64,9 +79,33 @@ describe('toConfluenceWiki', () => {
     );
   });
 
-  it('moves a code block out of a list item, which cannot hold it', () => {
+  // Confluence keeps a block inside the item when it starts on the next line
+  // with no blank line before it.
+  it('keeps a code block inside its list item', () => {
     expect(toConfluenceWiki('1. step\n\n   ```\n   run\n   ```\n2. next')).toBe(
-      '# step\n# next\n\n{noformat}\nrun\n{noformat}',
+      '# step\n{noformat}\nrun\n{noformat}\n# next',
+    );
+  });
+
+  it('keeps quotes, tables, and later text inside their list item', () => {
+    expect(
+      toConfluenceWiki(
+        '- a\n\n  > quoted\n\n  more\n- b\n\n  | x |\n  | - |\n  | 1 |\n\n  - child',
+      ),
+    ).toBe(
+      '* a\n{quote}\nquoted\n{quote}\n\\\\ more\n* b\n||x||\n|1|\n** child',
+    );
+  });
+
+  it('starts a list item that opens with a block on the marker line', () => {
+    expect(toConfluenceWiki('- ```\n  run\n  ```\n- next')).toBe(
+      '* {noformat}\nrun\n{noformat}\n* next',
+    );
+  });
+
+  it('marks task list items', () => {
+    expect(toConfluenceWiki('- [ ] open\n- [x] done\n- plain')).toBe(
+      '* ☐ open\n* (/) done\n* plain',
     );
   });
 
@@ -130,6 +169,35 @@ describe('toConfluenceWiki', () => {
     expect(toConfluenceWiki('> quoted')).toBe('{quote}\nquoted\n{quote}');
   });
 
+  it('turns GitHub alerts into panels', () => {
+    expect(toConfluenceWiki('> [!NOTE]\n> Heads up.')).toBe(
+      '{info}\nHeads up.\n{info}',
+    );
+    expect(toConfluenceWiki('> [!warning]\n> - one\n> - two')).toBe(
+      '{warning}\n* one\n* two\n{warning}',
+    );
+    // Jira has no {info}-style macros, but it has titled panels.
+    expect(toConfluenceWiki('> [!TIP]\n> Try it.', { target: 'jira' })).toBe(
+      '{panel:title=Tip}\nTry it.\n{panel}',
+    );
+    // As on GitHub, a marker with text after it is an ordinary quote.
+    expect(toConfluenceWiki('> [!NOTE] inline')).toBe(
+      '{quote}\n&#91;\\!NOTE&#93; inline\n{quote}',
+    );
+  });
+
+  it('drops HTML comments, even ones holding a ">"', () => {
+    expect(toConfluenceWiki('<!-- a note\nwith > inside -->\n\nText')).toBe(
+      'Text',
+    );
+  });
+
+  it('keeps words apart where block HTML tags are dropped', () => {
+    expect(
+      toConfluenceWiki('A <details><summary>More</summary>hidden</details> b'),
+    ).toMatch(/^A +More +hidden +b$/);
+  });
+
   it('turns footnotes into superscript numbers and trailing notes', () => {
     expect(toConfluenceWiki('Claim.[^1]\n\n[^1]: Source.')).toBe(
       'Claim.^1^\n\n----\n\n^1^ Source.',
@@ -156,6 +224,45 @@ describe('toConfluenceWiki', () => {
     expect(toConfluenceWiki('[site][s]\n\n[s]: https://example.com')).toBe(
       '[site|https://example.com]',
     );
+  });
+});
+
+describe('transform', () => {
+  const raw = (value: string): WikiMarkup => ({ type: 'wikiMarkup', value });
+
+  it('writes wikiMarkup nodes verbatim, inline and as blocks', () => {
+    const transform = (tree: Root) => {
+      const paragraph = tree.children[0];
+      if (paragraph.type !== 'paragraph') throw new Error('expected text');
+      paragraph.children.push(
+        { type: 'text', value: ' ' },
+        raw('{jira:ABC-1}'),
+      );
+      tree.children.push(raw('{toc}') as RootContent);
+    };
+    expect(toConfluenceWiki('See', { transform })).toBe(
+      'See {jira:ABC-1}\n\n{toc}',
+    );
+  });
+
+  it('braces formatting around wikiMarkup mid-word', () => {
+    const transform = (tree: Root) => {
+      const paragraph = tree.children[0];
+      if (paragraph.type !== 'paragraph') throw new Error('expected text');
+      paragraph.children = [
+        { type: 'text', value: 'a' },
+        { type: 'strong', children: [raw('{x}')] },
+        { type: 'text', value: 'b' },
+      ];
+    };
+    expect(toConfluenceWiki('placeholder', { transform })).toBe('a{*}{x}{*}b');
+  });
+
+  // Only a transform can make one: a document's own text or HTML never does.
+  it("doesn't let document content through unescaped", () => {
+    expect(
+      toConfluenceWiki('{jira:ABC-1} <span>{toc}</span>\n\n<div>{toc}</div>'),
+    ).toBe('&#123;jira:ABC-1&#125; &#123;toc&#125;\n\n&#123;toc&#125;');
   });
 });
 
