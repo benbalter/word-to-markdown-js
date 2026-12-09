@@ -27,7 +27,7 @@ describe('toConfluenceWiki', () => {
         'Use {name} and [x] or a|b. Wow !img! and (i) :) C:\\dir -struck- ',
       ),
     ).toBe(
-      'Use &#123;name&#125; and &#91;x&#93; or a\\|b. Wow \\!img! and \\(i) \\:) C:&#92;dir \\-struck\\-',
+      'Use &#123;name&#125; and &#91;x&#93; or a\\|b. Wow \\!img! and &#40;i) &#58;) C:&#92;dir \\-struck\\-',
     );
   });
 
@@ -39,6 +39,10 @@ describe('toConfluenceWiki', () => {
     ).toBe(
       'The "&#91;Draft&#93; Notes" folder, items&#91;0&#93;, &#123;&#123;name&#125;&#125;',
     );
+  });
+
+  it('breaks up an emoticon in TL;DR without a visible backslash', () => {
+    expect(toConfluenceWiki('## TL;DR')).toBe('h2. TL&#59;DR');
   });
 
   it('leaves hyphenated words and lone dashes alone', () => {

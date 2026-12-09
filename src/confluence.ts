@@ -130,7 +130,8 @@ function escapeText(value: string): string {
       case '(':
       case ':':
       case ';':
-        out += EMOTICON.test(text.slice(i)) ? `\\${ch}` : ch;
+        // An entity, not a backslash: Confluence shows the one in `\;`.
+        out += EMOTICON.test(text.slice(i)) ? `&#${ch.charCodeAt(0)};` : ch;
         continue;
       case '*':
       case '_':
