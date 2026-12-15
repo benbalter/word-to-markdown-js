@@ -45,7 +45,7 @@
     "astro": "^7.4.1",
     "docx": "^9.13.0",
     "eslint": "^10.13.0",
-    "eslint-config-prettier": "~10.1",
+    "eslint-config-prettier": "~10.2.0",
     "eslint-plugin-jest": "~29.17.0",
     "globals": "^17.13.0",
     "jest": "~30.5.2",
